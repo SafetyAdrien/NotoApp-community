@@ -1,0 +1,70 @@
+name: Communauté
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+concurrency:
+  group: community
+  cancel-in-progress: false
+jobs:
+  handle:
+    if: startsWith(github.event.issue.title, '[publish]') || startsWith(github.event.issue.title, '[remove]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const issue = context.payload.issue;
+            const login = issue.user.login;
+            const reply = async (msg) => {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: issue.number, body: msg });
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
+            };
+            const index = JSON.parse(fs.readFileSync('index.json', 'utf8'));
+            const safeId = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 64);
+            const clean = (svg) => String(svg || '')
+              .replace(/<script[\s\S]*?<\/script>/gi, '')
+              .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+              .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*')/gi, '')
+              .replace(/(href|xlink:href)\s*=\s*("|')\s*javascript:[^"']*("|')/gi, '');
+            if (issue.title.startsWith('[remove]')) {
+              const id = safeId(issue.title.slice(8).trim());
+              const i = index.findIndex(e => e.id === id);
+              if (i < 0) return reply(`Brouillon introuvable : \`${id}\`.`);
+              if (index[i].author !== login) return reply('Seul l’auteur peut retirer ce brouillon.');
+              index.splice(i, 1);
+              for (const ext of ['json', 'svg']) { try { fs.unlinkSync(`drafts/${id}.${ext}`); } catch (e) {} }
+              fs.writeFileSync('index.json', JSON.stringify(index, null, 1));
+            } else {
+              const m = (issue.body || '').match(/```json\s*([\s\S]*?)\s*```/);
+              if (!m) return reply('Contenu manquant (bloc JSON attendu).');
+              if (m[1].length > 62000) return reply('Brouillon trop volumineux (60 Ko au plus).');
+              let d; try { d = JSON.parse(m[1]); } catch (e) { return reply('JSON invalide.'); }
+              const id = safeId(d.id);
+              if (!id || !d.design || !Array.isArray(d.design.pages)) return reply('Brouillon invalide.');
+              const prev = index.find(e => e.id === id);
+              if (prev && prev.author !== login) return reply('Cet identifiant appartient à un autre auteur.');
+              const now = new Date().toISOString();
+              const entry = {
+                id, author: login,
+                author_name: String(d.author_name || login).slice(0, 60),
+                title: String(d.title || 'Sans titre').slice(0, 80),
+                description: String(d.description || '').slice(0, 400),
+                tags: (Array.isArray(d.tags) ? d.tags : []).map(t => String(t).slice(0, 24)).slice(0, 8),
+                pages: d.design.pages.length,
+                created: prev ? prev.created : now,
+                updated: now,
+              };
+              fs.writeFileSync(`drafts/${id}.json`, JSON.stringify({ ...entry, design: d.design }));
+              fs.writeFileSync(`drafts/${id}.svg`, clean(d.thumb));
+              if (prev) Object.assign(prev, entry); else index.unshift(entry);
+              fs.writeFileSync('index.json', JSON.stringify(index, null, 1));
+            }
+            const { execSync } = require('child_process');
+            execSync('git config user.name "noto-community[bot]" && git config user.email "actions@github.com"');
+            execSync('git add -A && git commit -m "' + (issue.title.startsWith('[remove]') ? 'Retrait' : 'Publication') + ' #' + issue.number + ' par ' + login + '" && git push');
+            await reply(issue.title.startsWith('[remove]') ? 'Brouillon retiré de la Communauté.' : 'Brouillon publié dans la Communauté ✔');
